@@ -5,9 +5,14 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     g++ \
     clang \
     lld \
+    libc++-dev \
+    libc++abi-dev \
+    libclang-rt-dev \
+    scons \
     cmake \
     gdb \
     valgrind \
+    linux-perf \
     clang-tidy \
     clang-format \
     cppcheck \
