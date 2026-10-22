@@ -183,9 +183,15 @@ class Engine:
             raise KarasError(f"'{shlex.join(command[:3])} ...' failed with exit code {code}")
         return code
 
+    def rootless_podman(self):
+        if Path(self.name).stem != "podman":
+            return False
+        if not self.available:
+            return sys.platform == "linux" and os.geteuid() != 0
+        return self.query("info", "--format", "{{.Host.Security.Rootless}}") == ["true"]
+
     def userns_args(self):
-        rootless_podman = Path(self.name).stem == "podman" and sys.platform == "linux" and os.geteuid() != 0
-        return [f"--userns=keep-id:uid={WORKER_UID},gid={WORKER_UID}"] if rootless_podman else []
+        return [f"--userns=keep-id:uid={WORKER_UID},gid={WORKER_UID}"] if self.rootless_podman() else []
 
     def query(self, *args):
         if not self.available:
