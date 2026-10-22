@@ -7,4 +7,4 @@ ln -sfnT /home/worker/.opencode/config /home/worker/.config/opencode
 ln -sfnT /home/worker/.opencode/cache /home/worker/.cache/opencode
 ln -sfnT /home/worker/.opencode/state /home/worker/.local/state/opencode
 
-exec /opt/opencode/bin/opencode --auto "$@"
+exec /usr/local/bin/opencode-credentials /opt/opencode/bin/opencode --auto "$@"

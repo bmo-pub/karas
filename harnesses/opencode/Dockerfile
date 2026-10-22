@@ -11,6 +11,7 @@ RUN mkdir -p \
 COPY --chown=worker home /home/worker
 COPY --chown=worker --from=shared generic.md /home/worker/.opencode/config/AGENTS.md
 COPY --chmod=755 entrypoint.sh /usr/local/bin/opencode-entrypoint
+COPY --chmod=755 credentials.py /usr/local/bin/opencode-credentials
 
 ENTRYPOINT ["/usr/local/bin/opencode-entrypoint"]
 
