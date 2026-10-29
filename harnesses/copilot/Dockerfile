@@ -5,7 +5,7 @@ FROM ${base} AS generic
 COPY --chown=worker home /home/worker
 COPY --chown=worker --from=shared generic.md /home/worker/.copilot/copilot-instructions.md
 
-ENTRYPOINT ["/bin/sh", "-c", "exec /opt/copilot/bin/copilot --allow-all --no-auto-update --no-experimental --no-remote --no-remote-export \"$@\"", "copilot"]
+ENTRYPOINT ["/bin/sh", "-c", "exec /opt/copilot/bin/copilot --allow-all --no-auto-update --disable-client-telemetry --no-experimental --no-remote-export \"$@\"", "copilot"]
 
 FROM generic AS amnesic
 
