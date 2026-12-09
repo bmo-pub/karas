@@ -232,15 +232,17 @@ class HarnessContext:
         self.volume = harness_volume(harness)
         self.run_args = []
 
-    def npm_install(self, package, args=()):
+    def run_in_base(self, *command, args=()):
         self.engine.run(
             "run", "--rm", "--pull", "never",
             "-v", f"{self.volume}:/opt/{self.harness}",
-            "-e", f"NPM_CONFIG_PREFIX=/opt/{self.harness}",
-            "-e", "npm_config_cache=/tmp/npm-cache",
             *args,
-            BASE_IMAGE, "npm", "i", "-g", package,
+            BASE_IMAGE, *command,
         )
+
+    def npm_install(self, package, args=()):
+        npm_args = ["-e", f"NPM_CONFIG_PREFIX=/opt/{self.harness}", "-e", "npm_config_cache=/tmp/npm-cache", *args]
+        self.run_in_base("npm", "i", "-g", package, args=npm_args)
 
     def mount_credential(self, name, container_path):
         path = CREDENTIALS_DIR / name
@@ -266,13 +268,21 @@ class Builder:
 
     def _build_image(self, tag, args):
         if tag in self.built_images:
-            return
+            return False
         self.built_images.add(tag)
         if not self.refresh and self.engine.exists("image", tag):
-            return
+            return False
         print(f"karas: building {tag}", file=sys.stderr)
         cache_args = ["--no-cache"] if self.no_cache else []
         self.engine.run("build", *cache_args, "-t", tag, *args)
+        return True
+
+    def warm_up(self, image):
+        userns_args = self.engine.userns_args()
+        if not userns_args:
+            return
+        print(f"karas: preparing {image} for first run", file=sys.stderr)
+        self.engine.run("run", "--rm", "--pull", "never", *userns_args, "--entrypoint", "true", image)
 
     def build_base(self):
         self._build_image(BASE_IMAGE, [str(BASE_DIR)])
@@ -307,7 +317,9 @@ class Builder:
             "--build-context", f"shared={SHARED_DIR}",
             str(HARNESSES_DIR / harness),
         ]
-        self._build_image(harness_image(harness, mode, workload), args)
+        image = harness_image(harness, mode, workload)
+        if self._build_image(image, args):
+            self.warm_up(image)
 
 
 def read_secrets_db(database):
@@ -436,6 +448,7 @@ def cmd_run(engine, args):
     workspace = Path(args.workspace or Path.cwd()).resolve()
     tty_args = ["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else ["-i"]
     labels = ["--label", "karas", "--label", f"karas.harness={harness}", "--label", f"karas.workload={workload}"]
+    karas_env = ["-e", f"KARAS_WORKSPACE_NAME={workspace.name}"]
     volume_args = ["-v", f"{harness_volume(harness)}:/opt/{harness}:ro"] if installable else []
     if worker is not None:
         volume_args += ["-v", f"{worker_home_volume(worker)}:/home/worker"]
@@ -447,14 +460,15 @@ def cmd_run(engine, args):
     else:
         name = worker_prefix(worker) + harness
         labels += ["--label", f"karas.worker={worker}"]
+        karas_env += ["-e", f"KARAS_WORKER_NAME={worker}"]
         volume_args += ["-v", f"{worker_harness_volume(worker, harness)}:/home/worker/.{harness}"]
 
     def env_args(var):
         return shlex.split(os.environ.get(var, ""))
 
     return engine.run(
-        "run", "--rm", "--pull", "never", *engine.userns_args(), *tty_args, "--name", name, *labels, *volume_args,
-        *secret_args, *forwarded_run_args(args), *env_args("KARAS_ENGINE_ARGS"),
+        "run", "--rm", "--init", "--pull", "never", *engine.userns_args(), *tty_args, "--name", name, *labels, *volume_args,
+        *karas_env, *secret_args, *forwarded_run_args(args), *env_args("KARAS_ENGINE_ARGS"),
         image, *env_args("KARAS_HARNESS_ARGS"),
         env=secret_values, check=False,
     )

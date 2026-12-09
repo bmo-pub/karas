@@ -5,7 +5,7 @@
 
 *Run AI coding assistants in isolated containers*
 
-[Quickstart](#quickstart) • [Usage](#usage) • [Credentials](#credentials) • [Secrets](#secrets) • [Workloads](#workloads) • [Build](#build)
+[Quickstart](#quickstart) • [Usage](#usage) • [Credentials](#credentials) • [Secrets](#secrets) • [Notifications](#notifications) • [Workloads](#workloads) • [Build](#build)
 
 </div>
 
@@ -65,7 +65,7 @@ karas run [-n WORKER] [--workspace PATH] [ENGINE OPTIONS] [harness] [workload]
 | `--workspace` | current directory | Host folder mounted into `/home/worker/workspace`. |
 | `-s`, `--secrets` | — | `GROUP[=PREFIX]`: [Secrets](#secrets) group to pass as environment variables (default prefix `SECRET_`). Repeatable. |
 | `--secrets-db` | `~/.karas/secrets.kdbx` | KeePassXC database used by `--secrets`. |
-| `harness` | `opencode` | `claude`, `codex`, `copilot`, `gemini`, `junie`, or `opencode`. |
+| `harness` | `opencode` | `antigravity`, `claude`, `codex`, `copilot`, `junie`, `opencode`, `pi`, or `qwen`. |
 | `workload` | `generic` | `generic`, `cpp`, `android`, or custom. |
 
 These engine options are forwarded to the engine's `run` command and may be repeated:
@@ -115,7 +115,7 @@ On Windows (`cmd`), set the variables first: `set "KARAS_HARNESS_ARGS=--model ha
 
 How a harness gets its credentials depends on whether it uses a login or an API token.
 
-**Login-based harnesses** (Claude, Codex, Gemini, OpenCode): log in interactively on the first run. In amnesic runs, the login is saved in `~/.karas/credentials/<harness>` (`%USERPROFILE%\.karas\credentials\<harness>` on Windows) and reused by later runs. In persistent runs, it stays in the worker's volume.
+**Login-based harnesses** (Antigravity, Claude, Codex, OpenCode, Pi, Qwen Code): log in interactively on the first run. In amnesic runs, the login is saved in `~/.karas/credentials/<harness>` (`%USERPROFILE%\.karas\credentials\<harness>` on Windows) and reused by later runs. In persistent runs, it stays in the worker's volume.
 
 **Token-based harnesses** (Copilot, Junie): store the token in the [Secrets](#secrets) database, in a group named `karas/<harness>`. Karas passes it to every run of that harness, amnesic or persistent:
 
@@ -154,11 +154,36 @@ To use another database, pass `--secrets-db PATH`. To unlock it with a key file,
 > [!NOTE]
 > The container engine stores environment variables in the container's configuration. Anyone who can run `docker inspect` on the host can read them while the container exists.
 
+## Notifications
+
+Karas can send a push notification through [ntfy](https://ntfy.sh) when the agent stops working and waits for you. It monitors container activity and terminal input, so it works the same for all harnesses. Subscribe to a topic in the ntfy app on your phone, then pass the topic URL, and optionally an access token, to the container:
+
+| Variable | Description |
+|---|---|
+| `SECRET_NTFY_URL` | Topic URL, for example `https://ntfy.sh/my-random-topic`. Notifications are off if it is not set. |
+| `SECRET_NTFY_TOKEN` | Optional ntfy access token. Use a token that can only publish to this topic. |
+| `KARAS_NOTIFY_DELAY` | Seconds of quiet without terminal input before the notification is sent. Default: `300`. |
+| `KARAS_NOTIFY_MIN_WORK` | Seconds of activity after your last input before a notification is possible. Default: `60`. |
+| `KARAS_NOTIFY_CPU` | CPU use, in percent of one core, above which the container is busy. Default: `5`. |
+| `KARAS_NOTIFY_NET` | Network traffic, in bytes per second, above which the container is busy. Default: `1024`. |
+
+Put them in a [Secrets](#secrets) group, or set them on the host and forward them with `-e`:
+
+```bash
+export SECRET_NTFY_URL=https://ntfy.sh/my-random-topic
+karas run -e SECRET_NTFY_URL -e KARAS_NOTIFY_DELAY=600 claude
+```
+
+The notification title contains the harness, the workspace folder name, and, for persistent runs, the worker name, for example `Claude Code - my-app (w1)`. It does not contain prompts or code.
+
+> [!NOTE]
+> The agent can read these variables. With a publish-only token, the worst it can do is send unwanted notifications to this topic.
+
 ## Workloads
 
 Workloads provide the compilers and tools available to the agent. The included ones are starting points; add your own under `workloads/`.
 
-- **`generic`**: Common CLI utilities (`git`, `python3`, `nodejs`, `npm`, `ripgrep`, `fd-find`, `jq`, `make`, `curl`, `wget`, `tree`).
+- **`generic`**: Common CLI utilities (`git`, `python3`, Node.js LTS with `npm`, `ripgrep`, `fd-find`, `jq`, `make`, `curl`, `wget`, `tree`).
 - **`cpp`**: `g++`, `clang`, `lld`, `cmake`, `gdb`, `valgrind`, `clang-tidy`, `clang-format`, `cppcheck`, and Boost.
 - **`android`**: JDK, Android SDK command-line tools, platform tools, API 36, and build tools.
 
@@ -234,7 +259,7 @@ karas/harness-<harness>-<mode>-<workload>
 |---|---|
 | **Harness** | The CLI, installed into a named volume (`karas-harness-<name>`) and mounted read-only at `/opt/<name>`. |
 | **Mode** | `amnesic` for throwaway runs, `generic` for persistent workers. |
-| **Workload** | System packages and compilers built on Debian Stable (`karas/base`). |
+| **Workload** | System packages and compilers built on Debian Stable (`karas/base`), with Node.js LTS from the official `node` image. |
 
 Persistent workers keep their state in two kinds of named volumes:
 

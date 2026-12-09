@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Send a push notification through ntfy when the agent stops working and waits for the user.
+
+Usage:
+  karas-notify run TITLE COMMAND [ARG...]  Start the activity watcher, then exec COMMAND.
+                                           The watcher starts only if SECRET_NTFY_URL is set
+                                           and the container has a terminal.
+  karas-notify stats                       Print activity samples without sending (calibration).
+  karas-notify send TITLE MESSAGE          Send now.
+
+The watcher sends one notification when the agent worked for KARAS_NOTIFY_MIN_WORK seconds
+(default 60) after the last terminal input, and then the container was quiet with no terminal
+input for KARAS_NOTIFY_DELAY seconds (default 300). The next notification needs new input.
+The container is busy when CPU use exceeds KARAS_NOTIFY_CPU percent of one core (default 5),
+network traffic exceeds KARAS_NOTIFY_NET bytes per second (default 1024), or the terminal
+shows continuous output.
+"""
+
+import os
+import stat
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+TERMINAL_INPUT = Path("/proc/1/fd/0")
+TERMINAL_OUTPUT = Path("/proc/1/fd/1")
+CGROUP_CPU = Path("/sys/fs/cgroup/cpu.stat")
+NET_DEV = Path("/proc/net/dev")
+SAMPLE_INTERVAL = 10
+OUTPUT_WINDOW = 3
+OUTPUT_BUSY_CHANGES = 2
+SEND_TIMEOUT = 10
+IDLE_MESSAGE = "Agent idle"
+
+
+def add_query(url, **params):
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.urlencode([*urllib.parse.parse_qsl(parts.query), *params.items()])
+    return urllib.parse.urlunsplit(parts._replace(query=query))
+
+
+def full_title(title):
+    workspace = os.environ.get("KARAS_WORKSPACE_NAME")
+    worker = os.environ.get("KARAS_WORKER_NAME")
+    origin = " ".join(filter(None, [workspace, worker and f"({worker})"]))
+    return f"{title} - {origin}" if origin else title
+
+
+def notifications_enabled():
+    return bool(os.environ.get("SECRET_NTFY_URL"))
+
+
+def send(title, message):
+    if not notifications_enabled():
+        return
+    headers = {}
+    token = os.environ.get("SECRET_NTFY_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        url = add_query(os.environ["SECRET_NTFY_URL"], title=full_title(title))
+        request = urllib.request.Request(url, data=message.encode(), headers=headers, method="POST")
+        urllib.request.urlopen(request, timeout=SEND_TIMEOUT).close()
+    except (OSError, ValueError):
+        pass
+
+
+def env_number(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def delay():
+    return env_number("KARAS_NOTIFY_DELAY", 300)
+
+
+def min_work():
+    return env_number("KARAS_NOTIFY_MIN_WORK", 60)
+
+
+def cpu_threshold():
+    return env_number("KARAS_NOTIFY_CPU", 5)
+
+
+def net_threshold():
+    return env_number("KARAS_NOTIFY_NET", 1024)
+
+
+def terminal_time(path, field):
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return getattr(info, field) if stat.S_ISCHR(info.st_mode) else None
+
+
+def last_input_time():
+    return terminal_time(TERMINAL_INPUT, "st_atime") or 0
+
+
+def last_output_time():
+    return terminal_time(TERMINAL_OUTPUT, "st_mtime")
+
+
+def has_terminal():
+    return terminal_time(TERMINAL_INPUT, "st_atime") is not None
+
+
+def cgroup_cpu_seconds():
+    for line in CGROUP_CPU.read_text().splitlines():
+        key, _, value = line.partition(" ")
+        if key == "usage_usec":
+            return int(value) / 1_000_000
+    raise ValueError("usage_usec not found")
+
+
+def process_cpu_seconds():
+    ticks = 0
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rpartition(")")[2].split()
+        except OSError:
+            continue
+        ticks += sum(int(value) for value in fields[11:15])
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def cpu_seconds():
+    try:
+        return cgroup_cpu_seconds()
+    except (OSError, ValueError):
+        pass
+    try:
+        return process_cpu_seconds()
+    except (OSError, ValueError):
+        return None
+
+
+def net_bytes():
+    try:
+        lines = NET_DEV.read_text().splitlines()[2:]
+        total = 0
+        for line in lines:
+            interface, _, counters = line.partition(":")
+            if interface.strip() == "lo":
+                continue
+            values = counters.split()
+            total += int(values[0]) + int(values[8])
+        return total
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def rate(current, previous, interval):
+    if current is None or previous is None or interval <= 0 or current < previous:
+        return None
+    return (current - previous) / interval
+
+
+class Sample:
+    def __init__(self, interval, cpu_percent, net_rate, output_busy):
+        self.interval = interval
+        self.cpu_percent = cpu_percent
+        self.net_rate = net_rate
+        self.output_busy = output_busy
+
+    @property
+    def busy(self):
+        return (
+            self.cpu_percent is None or self.cpu_percent > cpu_threshold()
+            or self.net_rate is None or self.net_rate > net_threshold()
+            or self.output_busy
+        )
+
+
+class Sampler:
+    def __init__(self):
+        self.clock = time.monotonic()
+        self.cpu = cpu_seconds()
+        self.net = net_bytes()
+        self.output = last_output_time()
+        self.output_changes = deque(maxlen=OUTPUT_WINDOW)
+
+    def sample(self):
+        clock, cpu, net, output = time.monotonic(), cpu_seconds(), net_bytes(), last_output_time()
+        interval = clock - self.clock
+        cpu_rate = rate(cpu, self.cpu, interval)
+        self.output_changes.append(output is None or output != self.output)
+        sample = Sample(
+            interval,
+            None if cpu_rate is None else cpu_rate * 100,
+            rate(net, self.net, interval),
+            sum(self.output_changes) >= OUTPUT_BUSY_CHANGES,
+        )
+        self.clock, self.cpu, self.net, self.output = clock, cpu, net, output
+        return sample
+
+
+class Watcher:
+    def __init__(self):
+        self.sampler = Sampler()
+        self.seen_input = last_input_time()
+        self.last_busy = time.time()
+        self.work = 0
+        self.notified = False
+
+    def step(self):
+        sample = self.sampler.sample()
+        now = time.time()
+        last_input = last_input_time()
+        if last_input > self.seen_input:
+            self.seen_input = last_input
+            self.work = 0
+            self.notified = False
+        if sample.busy:
+            self.last_busy = now
+            self.work += sample.interval
+        quiet = now - max(self.last_busy, last_input)
+        due = not self.notified and self.work >= min_work() and quiet >= delay()
+        if due:
+            self.notified = True
+        return sample, quiet, due
+
+
+def process_alive(pid):
+    return Path(f"/proc/{pid}").exists()
+
+
+def watch(title, harness_pid):
+    watcher = Watcher()
+    while process_alive(harness_pid):
+        time.sleep(SAMPLE_INTERVAL)
+        _, _, due = watcher.step()
+        if due:
+            send(title, IDLE_MESSAGE)
+
+
+def format_value(value, spec):
+    return "?" if value is None else format(value, spec)
+
+
+def stats():
+    watcher = Watcher()
+    print(f"thresholds: cpu {cpu_threshold():g}%  net {net_threshold():g} B/s  "
+          f"min work {min_work():g}s  delay {delay():g}s", flush=True)
+    try:
+        while True:
+            time.sleep(SAMPLE_INTERVAL)
+            sample, quiet, due = watcher.step()
+            print(
+                f"{time.strftime('%H:%M:%S')}  "
+                f"cpu {format_value(sample.cpu_percent, '6.1f')}%  "
+                f"net {format_value(sample.net_rate, '9.0f')} B/s  "
+                f"output {'busy' if sample.output_busy else 'idle'}  "
+                f"{'BUSY' if sample.busy else 'idle'}  "
+                f"work {watcher.work:4.0f}s  quiet {quiet:5.0f}s"
+                f"{'  NOTIFY' if due else ''}",
+                flush=True,
+            )
+    except KeyboardInterrupt:
+        pass
+
+
+def daemonize():
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    os.close(devnull)
+
+
+def start_watcher(title):
+    harness_pid = os.getpid()
+    child = os.fork()
+    if child:
+        os.waitpid(child, 0)
+        return
+    try:
+        if os.fork():
+            os._exit(0)
+        daemonize()
+        watch(title, harness_pid)
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def run(title, *command):
+    if notifications_enabled() and has_terminal():
+        try:
+            start_watcher(title)
+        except OSError:
+            pass
+    os.execvp(command[0], command)
+
+
+COMMANDS = {"run": (run, 2), "stats": (stats, 0), "send": (send, 2)}
+
+
+def main(argv):
+    command, min_args = COMMANDS.get(argv[0], (None, 0)) if argv else (None, 0)
+    args = argv[1:]
+    if command is None or len(args) < min_args or (command is not run and len(args) != min_args):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    command(*args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
