@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections import namedtuple
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -30,7 +31,7 @@ ENV_VAR_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MODES = ("generic", "amnesic")
 DEFAULT_HARNESS = "opencode"
 DEFAULT_WORKLOAD = "generic"
-WORKER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+WORKER_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 WORKLOAD_NAME = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 HARNESS_NAME = re.compile(r"^[a-z0-9]+(?:[._][a-z0-9]+)*$")
 GLOB_CHARS = set("*?[")
@@ -55,6 +56,12 @@ WORKER_PREFIX = "karas-worker-"
 WORKER_HOME = "home"
 WORKER_HARNESS_SUFFIX = "-data"
 WORKER_UID = 1000
+
+WORKER_LABEL = "karas.worker"
+AMNESIC_LABEL = "karas.amnesic"
+AMNESIC_NAME = re.compile(r"^([1-9][0-9]*)$")
+
+Container = namedtuple("Container", "name image status labels")
 
 
 class KarasError(Exception):
@@ -135,6 +142,38 @@ def parse_worker_home_volume(name):
     if name.startswith(WORKER_PREFIX) and name.endswith(suffix):
         return name[len(WORKER_PREFIX):-len(suffix)]
     return None
+
+
+def amnesic_index(container):
+    value = container.labels.get(AMNESIC_LABEL, "")
+    return int(value) if value.isdigit() else None
+
+
+def amnesic_name(index):
+    return str(index)
+
+
+def next_amnesic_index(containers):
+    used = {index for index in map(amnesic_index, containers) if index is not None}
+    return next(index for index in range(1, len(used) + 2) if index not in used)
+
+
+def resolve_container(containers, spec):
+    match = AMNESIC_NAME.match(spec)
+    if match:
+        index = int(match.group(1))
+        matches = [container for container in containers if amnesic_index(container) == index]
+        kind = "amnesic container"
+    else:
+        matches = [container for container in containers
+                   if container.name == spec or container.labels.get(WORKER_LABEL) == spec]
+        kind = "container"
+    if not matches:
+        raise KarasError(f"no running {kind} '{spec}' (see: karas ps)")
+    if len(matches) > 1:
+        names = ", ".join(container.name for container in matches)
+        raise KarasError(f"'{spec}' matches several containers ({names}); use one of these names")
+    return matches[0].name
 
 
 def validate_name(kind, name, pattern):
@@ -219,9 +258,12 @@ class Engine:
 
     def containers(self):
         containers = []
-        for line in self.query("ps", "--filter", "label=karas", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"):
-            name, image, status = line.split("\t")
-            containers.append((name, image.removeprefix("localhost/").removesuffix(":latest"), status))
+        for line in self.query("ps", "--filter", "label=karas",
+                               "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Labels}}"):
+            name, image, status, labels = line.split("\t", 3)
+            parsed = dict(part.partition("=")[::2] for part in labels.split(",") if part)
+            containers.append(Container(name, image.removeprefix("localhost/").removesuffix(":latest"),
+                                        status, parsed))
         return containers
 
 
@@ -455,11 +497,13 @@ def cmd_run(engine, args):
     volume_args += ["-v", f"{workspace}:/home/worker/workspace"]
 
     if worker is None:
+        index = next_amnesic_index(engine.containers())
         name = f"karas-{harness}-{secrets.token_hex(2)}"
+        labels += ["--label", f"{AMNESIC_LABEL}={index}"]
         volume_args += context.run_args
     else:
         name = worker_prefix(worker) + harness
-        labels += ["--label", f"karas.worker={worker}"]
+        labels += ["--label", f"{WORKER_LABEL}={worker}"]
         karas_env += ["-e", f"KARAS_WORKER_NAME={worker}"]
         volume_args += ["-v", f"{worker_harness_volume(worker, harness)}:/home/worker/.{harness}"]
 
@@ -513,12 +557,24 @@ def cmd_ps(engine, args):
     for worker in list_workers(volumes):
         worker_harnesses = sorted(filter(None, (parse_worker_harness_volume(v, worker) for v in volumes)))
         harness_list = ",".join(worker_harnesses) or "-"
-        running = [c for c in containers if owned_by_worker(c[0], worker)]
-        for name, image, status in running:
-            rows.append((worker, harness_list, name, image, status))
+        running = [c for c in containers if owned_by_worker(c.name, worker)]
+        for container in running:
+            rows.append((worker, harness_list, container.name, container.image, container.status))
         if not running:
             rows.append((worker, harness_list, "-", "-", "Stopped"))
-    print_table(["WORKER", "HARNESSES", "CONTAINER", "IMAGE", "STATUS"], rows)
+    for container in containers:
+        index = amnesic_index(container)
+        if index is not None:
+            harness = container.labels.get("karas.harness", "-")
+            rows.append((amnesic_name(index), harness, container.name, container.image, container.status))
+    rows.sort(key=lambda row: (0, int(row[0]), "") if row[0].isdigit() else (1, 0, row[0].lower()))
+    print_table(["NAME", "HARNESSES", "CONTAINER", "IMAGE", "STATUS"], rows)
+
+
+def cmd_sh(engine, args):
+    container = resolve_container(engine.containers(), args.container)
+    tty_args = ["-it"] if sys.stdin.isatty() and sys.stdout.isatty() else ["-i"]
+    return engine.run("exec", *tty_args, container, "bash", "-l", check=False)
 
 
 def refuse_if_running(containers):
@@ -535,7 +591,7 @@ def cmd_rm(engine, args):
     validate("worker", targets, known)
 
     containers = engine.containers()
-    refuse_if_running([c[0] for c in containers if any(owned_by_worker(c[0], w) for w in targets)])
+    refuse_if_running([c.name for c in containers if any(owned_by_worker(c.name, w) for w in targets)])
 
     to_remove = [v for v in volumes if any(owned_by_worker(v, w) for w in targets)]
     if to_remove:
@@ -574,10 +630,10 @@ def cmd_rmi(engine, args):
             remove_volumes.append(volume)
 
     blocking = []
-    for name, image, _ in engine.containers():
-        harness_parts = parse_harness_image(image)
-        if image in remove_images or (harness_parts and harness_volume(harness_parts[0]) in remove_volumes):
-            blocking.append(name)
+    for container in engine.containers():
+        harness_parts = parse_harness_image(container.image)
+        if container.image in remove_images or (harness_parts and harness_volume(harness_parts[0]) in remove_volumes):
+            blocking.append(container.name)
     refuse_if_running(blocking)
 
     remove_images.sort(key=lambda ref: (ref == BASE_IMAGE, ref.startswith(WORKLOAD_IMAGE_PREFIX)))
@@ -626,7 +682,12 @@ def build_parser():
                        help="rebuild all selected images without cache")
 
     commands.add_parser("ls", parents=[engine_options], help="list images and harness install volumes")
-    commands.add_parser("ps", parents=[engine_options], help="list workers and their status")
+    commands.add_parser("ps", parents=[engine_options], help="list workers and amnesic containers")
+
+    sh_parser = commands.add_parser("sh", parents=[engine_options],
+                                    help="open a shell in a running container")
+    sh_parser.add_argument("container", metavar="NAME",
+                           help="name from 'karas ps': worker name, amnesic name (1, 2, ...), or container name")
 
     rm = commands.add_parser("rm", parents=[engine_options], help="remove workers (their volumes)")
     rm.add_argument("workers", nargs="*", metavar="worker")
@@ -639,7 +700,8 @@ def build_parser():
     return parser
 
 
-COMMANDS = {"run": cmd_run, "build": cmd_build, "ls": cmd_ls, "ps": cmd_ps, "rm": cmd_rm, "rmi": cmd_rmi}
+COMMANDS = {"run": cmd_run, "build": cmd_build, "ls": cmd_ls, "ps": cmd_ps, "sh": cmd_sh,
+            "rm": cmd_rm, "rmi": cmd_rmi}
 
 
 def main(argv):

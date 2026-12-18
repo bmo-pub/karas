@@ -1,0 +1,11 @@
+{
+    "general": {
+        "enableAutoUpdate": false
+    },
+    "privacy": {
+        "usageStatisticsEnabled": false
+    },
+    "ui": {
+        "hideTips": true
+    }
+}

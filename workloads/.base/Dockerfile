@@ -32,6 +32,8 @@ COPY --from=node:lts-slim /usr/local/lib/node_modules /usr/local/lib/node_module
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 &&  ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false
+
 RUN groupadd -g 1000 worker && useradd -m -u 1000 -g 1000 -s /bin/bash worker # && usermod -aG sudo worker
 WORKDIR /home/worker/workspace
 CMD []

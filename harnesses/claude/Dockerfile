@@ -3,7 +3,7 @@ ARG base=karas/workload-generic
 FROM ${base} AS generic
 
 COPY --chown=worker home /home/worker
-COPY --chmod=755 --from=shared karas-notify /usr/local/bin/karas-notify
+COPY --chmod=755 --from=shared notify /usr/local/bin/karas-notify
 COPY --chown=worker --from=shared generic.md /home/worker/.claude/CLAUDE.md
 
 ENV CLAUDE_CONFIG_DIR="/home/worker/.claude" \

@@ -1,0 +1,7 @@
+{
+  "allowNonWorkspaceAccess": true,
+  "colorScheme": "terminal",
+  "trustedWorkspaces": [
+    "/home/worker/workspace"
+  ]
+}

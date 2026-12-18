@@ -38,7 +38,8 @@ karas [--engine docker|podman] [--dry-run] <command> ...
 | `run` | Run a harness (amnesic, or persistent with `-n`). |
 | `build` | Build or refresh images and harness installs. |
 | `ls` | List workload and harness images and harness install volumes. |
-| `ps` | List workers and whether they are running. |
+| `ps` | List workers and amnesic containers with their status. |
+| `sh` | Open a shell in a running container. |
 | `rm` | Remove workers. |
 | `rmi` | Remove images and harness install volumes. |
 
@@ -61,7 +62,7 @@ karas run [-n WORKER] [--workspace PATH] [ENGINE OPTIONS] [harness] [workload]
 
 | Option | Default | Description |
 |---|---|---|
-| `-n`, `--name`, `--worker` | — | Run as a persistent worker with this name. Without it, the run is amnesic. |
+| `-n`, `--name`, `--worker` | — | Run as a persistent worker with this name. Names must start with a letter. Without it, the run is amnesic. |
 | `--workspace` | current directory | Host folder mounted into `/home/worker/workspace`. |
 | `-s`, `--secrets` | — | `GROUP[=PREFIX]`: [Secrets](#secrets) group to pass as environment variables (default prefix `SECRET_`). Repeatable. |
 | `--secrets-db` | `~/.karas/secrets.kdbx` | KeePassXC database used by `--secrets`. |
@@ -236,7 +237,9 @@ karas build '*' myworkload:/path/dir # custom workload from another folder
 
 ```bash
 karas ls                           # workload/harness images and harness install volumes
-karas ps                           # workers: running or stopped
+karas ps                           # workers and amnesic containers: running or stopped
+karas sh 1                          # open a shell in amnesic container 1
+karas sh alice                     # open a shell in worker alice's running container
 karas rm alice                     # remove worker 'alice' (its volumes)
 karas rm --all                     # remove all workers
 karas rmi --harness claude         # remove Claude images and its install volume
@@ -246,6 +249,8 @@ karas rmi --all                    # remove all Karas images and harness install
 ```
 
 `--harness` and `--workload` accept glob patterns and may be repeated. `rm` and `rmi` refuse to remove anything in use by a running container.
+
+While running, each amnesic container has a logical name such as `1` or `2`. `ps` lists these next to persistent worker names, and `sh` accepts a logical name, a worker name, or a full container name. Worker names must start with a letter, so a name made only of digits always refers to an amnesic container. An amnesic container keeps its logical name until it exits; the lowest unused number is assigned to the next amnesic run.
 
 ## Architecture
 
